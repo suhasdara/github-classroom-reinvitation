@@ -1,0 +1,303 @@
+name: Test GitHub Permissions
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: 'Configuration file path (optional)'
+        required: false
+        default: 'course-config.yml'
+
+jobs:
+  test-permissions:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      
+    - name: Install yq for YAML processing
+      run: |
+        sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+        sudo chmod +x /usr/local/bin/yq
+        
+    - name: Load configuration
+      id: config
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        CONFIG_FILE="${{ github.event.inputs.config_file || 'course-config.yml' }}"
+        
+        echo "📄 Testing with configuration file: $CONFIG_FILE"
+        
+        if [ ! -f "$CONFIG_FILE" ]; then
+          echo "❌ Configuration file '$CONFIG_FILE' not found"
+          echo "Please create your configuration file first:"
+          echo "  1. Copy the course-config.yml template"
+          echo "  2. Edit the file with your course details"
+          echo "  3. Run this test again"
+          exit 1
+        fi
+        
+        # Load configuration
+        ORG_NAME=$(yq eval '.course.organization' "$CONFIG_FILE")
+        SEMESTER=$(yq eval '.course.semester' "$CONFIG_FILE")
+        COURSE_NAME=$(yq eval '.course.name // "Course"' "$CONFIG_FILE")
+        REPO_PREFIX=$(yq eval '.repository.prefix // "homework"' "$CONFIG_FILE")
+        REPO_SEPARATOR=$(yq eval '.repository.separator // "-"' "$CONFIG_FILE")
+        
+        # Validate required fields
+        if [ "$ORG_NAME" = "null" ] || [ -z "$ORG_NAME" ] || [ "$ORG_NAME" = "YOUR_ORG_NAME" ]; then
+          echo "❌ Invalid organization name in config: '$ORG_NAME'"
+          echo "Please update course.organization in your configuration file"
+          exit 1
+        fi
+        
+        if [ "$SEMESTER" = "null" ] || [ -z "$SEMESTER" ]; then
+          echo "❌ Missing semester in config"
+          echo "Please update course.semester in your configuration file"
+          exit 1
+        fi
+        
+        echo "✅ Configuration loaded successfully:"
+        echo "  Course: $COURSE_NAME"
+        echo "  Organization: $ORG_NAME"
+        echo "  Semester: $SEMESTER"
+        echo "  Repository pattern: ${REPO_PREFIX}${REPO_SEPARATOR}{number}${REPO_SEPARATOR}${SEMESTER}${REPO_SEPARATOR}{username}"
+        
+        # Set outputs for other steps
+        echo "organization=$ORG_NAME" >> $GITHUB_OUTPUT
+        echo "semester=$SEMESTER" >> $GITHUB_OUTPUT
+        echo "course_name=$COURSE_NAME" >> $GITHUB_OUTPUT
+        echo "repo_prefix=$REPO_PREFIX" >> $GITHUB_OUTPUT
+        echo "repo_separator=$REPO_SEPARATOR" >> $GITHUB_OUTPUT
+        
+    - name: Test GitHub CLI authentication
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        echo "🔐 Testing GitHub CLI authentication..."
+        
+        if [ -z "$GH_TOKEN" ]; then
+          echo "❌ REINVITE_TOKEN secret not found"
+          echo ""
+          echo "To fix this:"
+          echo "  1. Create a Personal Access Token at: https://github.com/settings/tokens"
+          echo "  2. Give it 'repo' and 'admin:org' permissions"
+          echo "  3. Add it as a repository secret named 'REINVITE_TOKEN'"
+          echo "  4. Go to: $(gh repo view --json url --jq .url)/settings/secrets/actions"
+          exit 1
+        fi
+        
+        if ! gh auth status; then
+          echo "❌ GitHub CLI authentication failed"
+          echo "Check that REINVITE_TOKEN is valid and has correct permissions"
+          exit 1
+        fi
+        
+        echo "✅ GitHub CLI authenticated successfully"
+        
+    - name: Test organization access
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        ORG_NAME="${{ steps.config.outputs.organization }}"
+        
+        echo "🏢 Testing organization access for: $ORG_NAME"
+        
+        if ! gh api "orgs/$ORG_NAME" --silent; then
+          echo "❌ Cannot access organization '$ORG_NAME'"
+          echo ""
+          echo "Common causes:"
+          echo "  • Organization name is incorrect (check spelling and case)"
+          echo "  • Token doesn't have 'admin:org' permission"
+          echo "  • You're not a member/admin of the organization"
+          echo "  • Organization has strict access policies"
+          echo ""
+          echo "To fix this:"
+          echo "  1. Verify organization exists: https://github.com/$ORG_NAME"
+          echo "  2. Check your token permissions at: https://github.com/settings/tokens"
+          echo "  3. Ensure you're an organization admin"
+          exit 1
+        fi
+        
+        echo "✅ Can access organization: $ORG_NAME"
+        
+        # Get organization info
+        ORG_INFO=$(gh api "orgs/$ORG_NAME" --jq '{name: .name, login: .login, public_repos: .public_repos, private_repos: .private_repos, plan: .plan.name}')
+        echo "Organization details: $ORG_INFO"
+        
+    - name: Test repository listing
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        ORG_NAME="${{ steps.config.outputs.organization }}"
+        
+        echo "📂 Testing repository listing..."
+        
+        REPOS=$(gh repo list "$ORG_NAME" --limit 10 --json name --jq '.[].name' || echo "")
+        
+        if [ -n "$REPOS" ]; then
+          REPO_COUNT=$(echo "$REPOS" | wc -l)
+          echo "✅ Can list repositories (showing first 10 of $REPO_COUNT+):"
+          echo "$REPOS" | head -5
+          if [ $(echo "$REPOS" | wc -l) -gt 5 ]; then
+            echo "... and $(( $(echo "$REPOS" | wc -l) - 5 )) more"
+          fi
+        else
+          echo "⚠️  No repositories found (this may be normal for new organizations)"
+        fi
+        
+    - name: Test assignment repository detection
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        ORG_NAME="${{ steps.config.outputs.organization }}"
+        SEMESTER="${{ steps.config.outputs.semester }}"
+        REPO_PREFIX="${{ steps.config.outputs.repo_prefix }}"
+        REPO_SEPARATOR="${{ steps.config.outputs.repo_separator }}"
+        
+        echo "🎯 Testing assignment repository detection..."
+        echo "Looking for pattern: ${REPO_PREFIX}${REPO_SEPARATOR}*${REPO_SEPARATOR}${SEMESTER}${REPO_SEPARATOR}*"
+        
+        # Create regex pattern for assignment repositories
+        PATTERN="${REPO_PREFIX}${REPO_SEPARATOR}[0-9]+${REPO_SEPARATOR}${SEMESTER}${REPO_SEPARATOR}"
+        
+        ASSIGNMENT_REPOS=$(gh repo list "$ORG_NAME" --limit 100 --json name --jq '.[].name' 2>/dev/null | grep -E "^$PATTERN" || echo "")
+        
+        if [ -n "$ASSIGNMENT_REPOS" ]; then
+          ASSIGNMENT_COUNT=$(echo "$ASSIGNMENT_REPOS" | wc -l)
+          echo "✅ Found $ASSIGNMENT_COUNT assignment repositories:"
+          echo "$ASSIGNMENT_REPOS" | head -5
+          if [ $(echo "$ASSIGNMENT_REPOS" | wc -l) -gt 5 ]; then
+            echo "... and $(( $(echo "$ASSIGNMENT_REPOS" | wc -l) - 5 )) more"
+          fi
+          
+          # Test with first repository found
+          FIRST_REPO=$(echo "$ASSIGNMENT_REPOS" | head -1)
+          echo ""
+          echo "🧪 Testing API access with: $FIRST_REPO"
+          
+          # Test invitation API access
+          if gh api "repos/$ORG_NAME/$FIRST_REPO/invitations" --silent; then
+            echo "✅ Can access invitation API"
+          else
+            echo "⚠️  Cannot access invitation API (may need 'repo' scope)"
+          fi
+          
+          # Test collaborator API access  
+          if gh api "repos/$ORG_NAME/$FIRST_REPO/collaborators" --silent; then
+            echo "✅ Can access collaborator API"
+          else
+            echo "⚠️  Cannot access collaborator API"
+          fi
+          
+        else
+          echo "⚠️  No assignment repositories found matching pattern"
+          echo ""
+          echo "This is normal if:"
+          echo "  • Course hasn't started yet"
+          echo "  • No assignments have been distributed via GitHub Classroom"
+          echo "  • Repository naming pattern is different"
+          echo ""
+          echo "If assignments exist but aren't found:"
+          echo "  • Check repository naming in GitHub Classroom settings"
+          echo "  • Verify semester code matches repository names"
+          echo "  • Check repository prefix (homework vs assignment vs project)"
+        fi
+        
+    - name: Test specific assignment configuration
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        CONFIG_FILE="${{ github.event.inputs.config_file || 'course-config.yml' }}"
+        ORG_NAME="${{ steps.config.outputs.organization }}"
+        SEMESTER="${{ steps.config.outputs.semester }}"
+        REPO_PREFIX="${{ steps.config.outputs.repo_prefix }}"
+        REPO_SEPARATOR="${{ steps.config.outputs.repo_separator }}"
+        
+        echo "📋 Testing specific assignment configurations..."
+        
+        # Get first few assignments from config
+        ASSIGNMENT_COUNT=$(yq eval '.assignments | length' "$CONFIG_FILE")
+        
+        if [ "$ASSIGNMENT_COUNT" = "0" ] || [ "$ASSIGNMENT_COUNT" = "null" ]; then
+          echo "⚠️  No assignments defined in configuration"
+          echo "Add some assignments to test repository access"
+          exit 0
+        fi
+        
+        echo "Testing first 3 assignments from configuration..."
+        
+        for i in $(seq 0 $(( ASSIGNMENT_COUNT > 3 ? 2 : ASSIGNMENT_COUNT - 1 ))); do
+          ASSIGNMENT_NUM=$(yq eval ".assignments[$i].number" "$CONFIG_FILE")
+          ASSIGNMENT_NAME=$(yq eval ".assignments[$i].name // \"Assignment $ASSIGNMENT_NUM\"" "$CONFIG_FILE")
+          
+          if [ "$ASSIGNMENT_NUM" = "null" ]; then
+            continue
+          fi
+          
+          EXPECTED_PATTERN="${REPO_PREFIX}${REPO_SEPARATOR}${ASSIGNMENT_NUM}${REPO_SEPARATOR}${SEMESTER}${REPO_SEPARATOR}"
+          
+          echo ""
+          echo "Assignment $ASSIGNMENT_NUM: $ASSIGNMENT_NAME"
+          echo "  Expected pattern: ${EXPECTED_PATTERN}*"
+          
+          MATCHING_REPOS=$(gh repo list "$ORG_NAME" --limit 100 --json name --jq '.[].name' 2>/dev/null | grep -E "^$EXPECTED_PATTERN" || echo "")
+          
+          if [ -n "$MATCHING_REPOS" ]; then
+            REPO_COUNT=$(echo "$MATCHING_REPOS" | wc -l)
+            echo "  ✅ Found $REPO_COUNT repositories"
+            echo "  Sample: $(echo "$MATCHING_REPOS" | head -1)"
+          else
+            echo "  ⚠️  No repositories found (assignment may not be distributed yet)"
+          fi
+        done
+        
+    - name: Test API rate limits
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        echo "📊 Checking API rate limits..."
+        
+        RATE_LIMIT_INFO=$(gh api rate_limit --jq '{core: .rate, search: .search}')
+        echo "Current rate limit status: $RATE_LIMIT_INFO"
+        
+        REMAINING=$(gh api rate_limit --jq '.rate.remaining')
+        LIMIT=$(gh api rate_limit --jq '.rate.limit')
+        RESET_TIME=$(gh api rate_limit --jq '.rate.reset')
+        RESET_DATE=$(date -d "@$RESET_TIME" 2>/dev/null || echo "unknown")
+        
+        echo "API calls remaining: $REMAINING / $LIMIT"
+        echo "Rate limit resets: $RESET_DATE"
+        
+        if [ "$REMAINING" -lt 100 ]; then
+          echo "⚠️  Low API calls remaining - consider waiting before running automation"
+        else
+          echo "✅ Sufficient API calls available"
+        fi
+        
+    - name: Create test summary
+      if: always()
+      run: |
+        echo "# 🧪 GitHub Permissions Test Results" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Configuration File**: ${{ github.event.inputs.config_file || 'course-config.yml' }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Course**: ${{ steps.config.outputs.course_name }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Organization**: ${{ steps.config.outputs.organization }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Semester**: ${{ steps.config.outputs.semester }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Repository Pattern**: ${{ steps.config.outputs.repo_prefix }}${{ steps.config.outputs.repo_separator }}{number}${{ steps.config.outputs.repo_separator }}${{ steps.config.outputs.semester }}${{ steps.config.outputs.repo_separator }}{username}" >> $GITHUB_STEP_SUMMARY
+        echo "**Test Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Test Date**: $(date -u)" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        
+        if [ "${{ job.status }}" = "success" ]; then
+          echo "✅ **All tests passed!** Your configuration and permissions are ready for automation." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Next Steps**:" >> $GITHUB_STEP_SUMMARY
+          echo "1. Test assignment logic: \`gh workflow run reinvite-debug.yml\`" >> $GITHUB_STEP_SUMMARY
+          echo "2. Run a dry test: \`gh workflow run reinvite-cron.yml -f assignment_numbers=\"1\" -f dry_run=\"true\"\`" >> $GITHUB_STEP_SUMMARY
+          echo "3. Enable automation by committing your configuration" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "❌ **Some tests failed.** Check the workflow logs above and fix any issues before proceeding." >> $GITHUB_STEP_SUMMARY
+        fi

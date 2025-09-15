@@ -1,0 +1,68 @@
+# GitHub Classroom Automation Configuration
+# Copy this to course-config.yml and customize for your course
+
+# Course Information
+course:
+  # Your GitHub organization name (required)
+  organization: "YOUR_ORG_NAME"
+  
+  # Semester/term identifier used in repository names (required)
+  # Examples: "f25", "s26", "fall2025", "spring2026"
+  semester: "f25"
+  
+  # Course name for logging (optional)
+  name: "Data Science Fundamentals"
+
+# Assignment Schedule
+# List all assignments with their dates
+assignments:
+  - number: 1
+    name: "Python Basics"                    # Optional: assignment name
+    release_date: "2025-08-25"              # When students get access (YYYY-MM-DD)
+    due_date: "2025-09-05"                  # Assignment due date (YYYY-MM-DD)
+    late_period_days: 5                     # Days after due date to keep processing invites
+    
+  - number: 2
+    name: "Data Structures"
+    release_date: "2025-09-05"              # Typically when previous assignment is due
+    due_date: "2025-09-12"
+    late_period_days: 5
+    
+  - number: 3
+    name: "NumPy and Pandas"
+    release_date: "2025-09-12"
+    due_date: "2025-09-19"
+    late_period_days: 5
+    
+  - number: 4
+    name: "Data Visualization"
+    release_date: "2025-09-19"
+    due_date: "2025-09-26"
+    late_period_days: 5
+    
+  - number: 5
+    name: "Statistical Analysis"
+    release_date: "2025-09-26"
+    due_date: "2025-10-03"
+    late_period_days: 5
+    
+  # Add more assignments as needed...
+
+# Repository Naming Configuration
+repository:
+  # Repository name pattern: {prefix}-{number}-{semester}-{username}
+  # Examples:
+  #   homework-1-f25-johndoe
+  #   assignment-2-s26-janedoe
+  #   project-1-f25-student123
+  
+  prefix: "homework"                        # Repository prefix
+  separator: "-"                           # Separator character
+  
+  # Alternative patterns (uncomment to use):
+  # prefix: "assignment"                   # assignment-1-f25-username
+  # prefix: "project"                      # project-1-f25-username
+  # prefix: "lab"                          # lab-1-f25-username
+
+# Note: Automation schedule is set in .github/workflows/reinvite-cron.yml
+# You can edit the cron expressions there to change when automation runs

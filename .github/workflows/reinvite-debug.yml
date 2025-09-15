@@ -1,0 +1,237 @@
+name: GitHub Classroom Automation (Debug Mode)
+
+on:
+  workflow_dispatch:
+    inputs:
+      debug_date:
+        description: 'Test date (YYYY-MM-DD) - leave empty for current date'
+        required: false
+        default: ''
+      config_file:
+        description: 'Configuration file path (optional)'
+        required: false
+        default: 'course-config.yml'
+
+jobs:
+  debug-assignment-logic:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      
+    - name: Install yq for YAML processing
+      run: |
+        sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+        sudo chmod +x /usr/local/bin/yq
+        
+    - name: Load configuration
+      id: config
+      run: |
+        CONFIG_FILE="${{ github.event.inputs.config_file || 'course-config.yml' }}"
+        
+        if [ ! -f "$CONFIG_FILE" ]; then
+          echo "❌ Configuration file '$CONFIG_FILE' not found"
+          exit 1
+        fi
+        
+        echo "📄 Using configuration file: $CONFIG_FILE"
+        
+        # Load basic info
+        ORG_NAME=$(yq eval '.course.organization' "$CONFIG_FILE")
+        SEMESTER=$(yq eval '.course.semester' "$CONFIG_FILE")
+        COURSE_NAME=$(yq eval '.course.name // "Course"' "$CONFIG_FILE")
+        REPO_PREFIX=$(yq eval '.repository.prefix // "homework"' "$CONFIG_FILE")
+        REPO_SEPARATOR=$(yq eval '.repository.separator // "-"' "$CONFIG_FILE")
+        
+        echo "organization=$ORG_NAME" >> $GITHUB_OUTPUT
+        echo "semester=$SEMESTER" >> $GITHUB_OUTPUT
+        echo "course_name=$COURSE_NAME" >> $GITHUB_OUTPUT
+        echo "repo_prefix=$REPO_PREFIX" >> $GITHUB_OUTPUT
+        echo "repo_separator=$REPO_SEPARATOR" >> $GITHUB_OUTPUT
+        
+    - name: Debug assignment date logic
+      run: |
+        CONFIG_FILE="${{ github.event.inputs.config_file || 'course-config.yml' }}"
+        ORG_NAME="${{ steps.config.outputs.organization }}"
+        SEMESTER="${{ steps.config.outputs.semester }}"
+        COURSE_NAME="${{ steps.config.outputs.course_name }}"
+        REPO_PREFIX="${{ steps.config.outputs.repo_prefix }}"
+        REPO_SEPARATOR="${{ steps.config.outputs.repo_separator }}"
+        
+        # Use provided debug date or current date
+        if [ -n "${{ github.event.inputs.debug_date }}" ]; then
+          TEST_DATE="${{ github.event.inputs.debug_date }}"
+          echo "🧪 Testing with date: $TEST_DATE"
+        else
+          TEST_DATE=$(date +%Y-%m-%d)
+          echo "📅 Using current date: $TEST_DATE (UTC)"
+        fi
+        
+        TEST_TIMESTAMP=$(date -d "$TEST_DATE" +%s)
+        
+        echo ""
+        echo "🏫 Course Information:"
+        echo "===================="
+        echo "Course: $COURSE_NAME"
+        echo "Organization: $ORG_NAME"
+        echo "Semester: $SEMESTER"
+        echo "Repository pattern: ${REPO_PREFIX}${REPO_SEPARATOR}{number}${REPO_SEPARATOR}${SEMESTER}${REPO_SEPARATOR}{username}"
+        echo ""
+        
+        # Get assignment count
+        ASSIGNMENT_COUNT=$(yq eval '.assignments | length' "$CONFIG_FILE")
+        
+        if [ "$ASSIGNMENT_COUNT" = "0" ] || [ "$ASSIGNMENT_COUNT" = "null" ]; then
+          echo "❌ No assignments found in configuration file"
+          exit 1
+        fi
+        
+        echo "📚 Assignment Status Analysis for $TEST_DATE:"
+        echo "=============================================="
+        
+        ACTIVE_LIST=()
+        PENDING_LIST=()
+        CLOSED_LIST=()
+        
+        # Check each assignment
+        for i in $(seq 0 $((ASSIGNMENT_COUNT - 1))); do
+          ASSIGNMENT_NUM=$(yq eval ".assignments[$i].number" "$CONFIG_FILE")
+          ASSIGNMENT_NAME=$(yq eval ".assignments[$i].name // \"Assignment $ASSIGNMENT_NUM\"" "$CONFIG_FILE")
+          RELEASE_DATE=$(yq eval ".assignments[$i].release_date" "$CONFIG_FILE")
+          DUE_DATE=$(yq eval ".assignments[$i].due_date" "$CONFIG_FILE")
+          LATE_PERIOD_DAYS=$(yq eval ".assignments[$i].late_period_days // 5" "$CONFIG_FILE")
+          
+          # Skip if required fields are missing
+          if [ "$ASSIGNMENT_NUM" = "null" ] || [ "$RELEASE_DATE" = "null" ] || [ "$DUE_DATE" = "null" ]; then
+            echo "⚠️  Assignment $i: missing required fields (skipping)"
+            continue
+          fi
+          
+          RELEASE_TIMESTAMP=$(date -d "$RELEASE_DATE" +%s)
+          DUE_TIMESTAMP=$(date -d "$DUE_DATE" +%s)
+          LATE_END_DATE=$(date -d "$DUE_DATE + $LATE_PERIOD_DAYS days" +%Y-%m-%d)
+          LATE_END_TIMESTAMP=$(date -d "$LATE_END_DATE" +%s)
+          
+          # Determine status
+          if [ $TEST_TIMESTAMP -ge $RELEASE_TIMESTAMP ] && [ $TEST_TIMESTAMP -le $LATE_END_TIMESTAMP ]; then
+            if [ $TEST_TIMESTAMP -lt $DUE_TIMESTAMP ]; then
+              STATUS="🟡 ACTIVE (before due)"
+              ICON="🟡"
+            elif [ $TEST_TIMESTAMP -eq $DUE_TIMESTAMP ]; then
+              STATUS="🟠 ACTIVE (due today)"
+              ICON="🟠"
+            else
+              STATUS="🟢 ACTIVE (late period)"
+              ICON="🟢"
+            fi
+            ACTIVE_LIST+=($ASSIGNMENT_NUM)
+          elif [ $TEST_TIMESTAMP -lt $RELEASE_TIMESTAMP ]; then
+            STATUS="🔵 PENDING (not released)"
+            ICON="🔵"
+            PENDING_LIST+=($ASSIGNMENT_NUM)
+          else
+            STATUS="🔴 CLOSED (late period ended)"
+            ICON="🔴"
+            CLOSED_LIST+=($ASSIGNMENT_NUM)
+          fi
+          
+          printf "%-15s %s\n" "Assignment $ASSIGNMENT_NUM:" "$STATUS"
+          printf "%-15s %s\n" "" "\"$ASSIGNMENT_NAME\""
+          printf "%-15s Release: %s | Due: %s | Late until: %s\n" "" "$RELEASE_DATE" "$DUE_DATE" "$LATE_END_DATE"
+          
+          # Calculate days until key dates
+          DAYS_TO_RELEASE=$(( (RELEASE_TIMESTAMP - TEST_TIMESTAMP) / 86400 ))
+          DAYS_TO_DUE=$(( (DUE_TIMESTAMP - TEST_TIMESTAMP) / 86400 ))
+          DAYS_TO_CLOSE=$(( (LATE_END_TIMESTAMP - TEST_TIMESTAMP) / 86400 ))
+          
+          if [ $DAYS_TO_RELEASE -gt 0 ]; then
+            printf "%-15s ⏰ Releases in %d days\n" "" "$DAYS_TO_RELEASE"
+          elif [ $DAYS_TO_DUE -gt 0 ]; then
+            printf "%-15s ⏰ Due in %d days\n" "" "$DAYS_TO_DUE"
+          elif [ $DAYS_TO_CLOSE -gt 0 ]; then
+            printf "%-15s ⏰ Late period ends in %d days\n" "" "$DAYS_TO_CLOSE"
+          elif [ $DAYS_TO_CLOSE -eq 0 ]; then
+            printf "%-15s ⏰ Late period ends today\n" ""
+          else
+            printf "%-15s ⏰ Closed %d days ago\n" "" "$((-DAYS_TO_CLOSE))"
+          fi
+          echo ""
+        done
+        
+        echo "📊 Summary for $TEST_DATE:"
+        echo "=========================="
+        
+        if [ ${#ACTIVE_LIST[@]} -eq 0 ]; then
+          echo "❌ No active assignments (automation will not process anything)"
+        else
+          echo "✅ Active assignments: ${ACTIVE_LIST[*]} (Total: ${#ACTIVE_LIST[@]})"
+          if [ ${#ACTIVE_LIST[@]} -gt 1 ]; then
+            echo "⚠️  Multiple assignments active - automation will process each one"
+            echo "   This means higher API usage and longer processing time"
+          fi
+        fi
+        
+        if [ ${#PENDING_LIST[@]} -gt 0 ]; then
+          echo "🔵 Pending assignments: ${PENDING_LIST[*]} (Total: ${#PENDING_LIST[@]})"
+        fi
+        
+        if [ ${#CLOSED_LIST[@]} -gt 0 ]; then
+          echo "🔴 Closed assignments: ${CLOSED_LIST[*]} (Total: ${#CLOSED_LIST[@]})"
+        fi
+        
+        echo ""
+        echo "🔄 Automation Impact:"
+        echo "===================="
+        
+        if [ ${#ACTIVE_LIST[@]} -eq 0 ]; then
+          echo "• No processing will occur"
+          echo "• Scheduled workflows will complete quickly"
+          echo "• Minimal API usage"
+        else
+          echo "• Will process assignments: ${ACTIVE_LIST[*]}"
+          echo "• Expected repository pattern(s):"
+          for assignment in "${ACTIVE_LIST[@]}"; do
+            echo "  - ${REPO_PREFIX}${REPO_SEPARATOR}${assignment}${REPO_SEPARATOR}${SEMESTER}${REPO_SEPARATOR}{username}"
+          done
+          
+          # Estimate processing impact
+          TOTAL_ASSIGNMENTS=${#ACTIVE_LIST[@]}
+          if [ $TOTAL_ASSIGNMENTS -eq 1 ]; then
+            echo "• Processing impact: Low (single assignment)"
+          elif [ $TOTAL_ASSIGNMENTS -le 3 ]; then
+            echo "• Processing impact: Medium ($TOTAL_ASSIGNMENTS assignments)"
+          else
+            echo "• Processing impact: High ($TOTAL_ASSIGNMENTS assignments)"
+            echo "  Consider staggering processing or increasing automation frequency"
+          fi
+        fi
+        
+        
+        # Key overlap periods information
+        echo ""
+        echo "🔄 Key Information:"
+        echo "=================="
+        echo "• Assignments are active from release_date until (due_date + late_period_days)"
+        echo "• Multiple assignments may be active simultaneously during overlap periods"
+        echo "• The automation processes ALL active assignments in each run"
+        echo "• Students with pending GitHub invitations will be re-invited"
+        
+        # Configuration validation reminder
+        echo ""
+        echo "🔍 Validation Reminder:"
+        echo "======================"
+        echo "To validate your full configuration, run:"
+        echo "  ./scripts/reinvite.sh -a 1 --dry-run"
+        
+    - name: Create debug summary
+      run: |
+        echo "# 🧪 Assignment Debug Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Debug Date**: ${{ github.event.inputs.debug_date || 'Current date' }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Configuration**: ${{ github.event.inputs.config_file || 'course-config.yml' }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Course**: ${{ steps.config.outputs.course_name }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Organization**: ${{ steps.config.outputs.organization }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Semester**: ${{ steps.config.outputs.semester }}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "Check the workflow logs above for detailed assignment status analysis." >> $GITHUB_STEP_SUMMARY

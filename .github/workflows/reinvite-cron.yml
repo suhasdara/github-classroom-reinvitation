@@ -1,0 +1,304 @@
+name: GitHub Classroom Reinvite Automation
+
+on:
+  # schedule:
+  #   # DISABLED BY DEFAULT - Uncomment and customize after testing
+  #   # Default fallback schedule (runs every 4 hours)
+  #   - cron: '0 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      assignment_numbers:
+        description: 'Assignment numbers to process (comma-separated, e.g., "2,3")'
+        required: true
+        default: ''
+      student_username:
+        description: 'Specific student username (optional)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Dry run mode (true/false)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      config_file:
+        description: 'Configuration file path (optional)'
+        required: false
+        default: 'course-config.yml'
+
+jobs:
+  load-configuration:
+    runs-on: ubuntu-latest
+    outputs:
+      organization: ${{ steps.config.outputs.organization }}
+      semester: ${{ steps.config.outputs.semester }}
+      active_assignments: ${{ steps.assignment-logic.outputs.active_assignments }}
+      assignment_list: ${{ steps.assignment-logic.outputs.assignment_list }}
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      
+    - name: Install yq for YAML processing
+      run: |
+        sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+        sudo chmod +x /usr/local/bin/yq
+        
+    - name: Load configuration
+      id: config
+      run: |
+        CONFIG_FILE="${{ github.event.inputs.config_file || 'course-config.yml' }}"
+        
+        if [ ! -f "$CONFIG_FILE" ]; then
+          echo "❌ Configuration file '$CONFIG_FILE' not found"
+          echo "Make sure you have created and committed your configuration file"
+          exit 1
+        fi
+        
+        echo "📄 Loading configuration from: $CONFIG_FILE"
+        
+        # Load basic configuration
+        ORG_NAME=$(yq eval '.course.organization' "$CONFIG_FILE")
+        SEMESTER=$(yq eval '.course.semester' "$CONFIG_FILE")
+        COURSE_NAME=$(yq eval '.course.name // "Course"' "$CONFIG_FILE")
+        REPO_PREFIX=$(yq eval '.repository.prefix // "homework"' "$CONFIG_FILE")
+        
+        
+        # Validate required fields
+        if [ "$ORG_NAME" = "null" ] || [ -z "$ORG_NAME" ]; then
+          echo "❌ Missing required field 'course.organization' in config file"
+          exit 1
+        fi
+        
+        if [ "$SEMESTER" = "null" ] || [ -z "$SEMESTER" ]; then
+          echo "❌ Missing required field 'course.semester' in config file"
+          exit 1
+        fi
+        
+        echo "✅ Configuration loaded successfully:"
+        echo "  Organization: $ORG_NAME"
+        echo "  Semester: $SEMESTER" 
+        echo "  Course: $COURSE_NAME"
+        echo "  Repository prefix: $REPO_PREFIX"
+        
+        # Set outputs
+        echo "organization=$ORG_NAME" >> $GITHUB_OUTPUT
+        echo "semester=$SEMESTER" >> $GITHUB_OUTPUT
+        echo "course_name=$COURSE_NAME" >> $GITHUB_OUTPUT
+        echo "repo_prefix=$REPO_PREFIX" >> $GITHUB_OUTPUT
+        
+    - name: Determine active assignments
+      id: assignment-logic
+      run: |
+        CONFIG_FILE="${{ github.event.inputs.config_file || 'course-config.yml' }}"
+        
+        CURRENT_DATE=$(date +%Y-%m-%d)
+        CURRENT_TIMESTAMP=$(date -d "$CURRENT_DATE" +%s)
+        
+        echo "Current date: $CURRENT_DATE (UTC)"
+        echo ""
+        
+        # Get all assignments from config
+        ASSIGNMENT_COUNT=$(yq eval '.assignments | length' "$CONFIG_FILE")
+        
+        if [ "$ASSIGNMENT_COUNT" = "0" ] || [ "$ASSIGNMENT_COUNT" = "null" ]; then
+          echo "❌ No assignments found in configuration file"
+          exit 1
+        fi
+        
+        echo "📚 Found $ASSIGNMENT_COUNT assignments in configuration"
+        
+        ACTIVE_ASSIGNMENTS=()
+        
+        # Check each assignment to see if it's currently active
+        for i in $(seq 0 $((ASSIGNMENT_COUNT - 1))); do
+          ASSIGNMENT_NUM=$(yq eval ".assignments[$i].number" "$CONFIG_FILE")
+          ASSIGNMENT_NAME=$(yq eval ".assignments[$i].name // \"Assignment $ASSIGNMENT_NUM\"" "$CONFIG_FILE")
+          RELEASE_DATE=$(yq eval ".assignments[$i].release_date" "$CONFIG_FILE")
+          DUE_DATE=$(yq eval ".assignments[$i].due_date" "$CONFIG_FILE")
+          LATE_PERIOD_DAYS=$(yq eval ".assignments[$i].late_period_days // 5" "$CONFIG_FILE")
+          
+          # Skip if required fields are missing
+          if [ "$ASSIGNMENT_NUM" = "null" ] || [ "$RELEASE_DATE" = "null" ] || [ "$DUE_DATE" = "null" ]; then
+            echo "⚠️  Skipping assignment $i: missing required fields"
+            continue
+          fi
+          
+          RELEASE_TIMESTAMP=$(date -d "$RELEASE_DATE" +%s)
+          DUE_TIMESTAMP=$(date -d "$DUE_DATE" +%s)
+          
+          # Late submission period ends after due date
+          LATE_END_DATE=$(date -d "$DUE_DATE + $LATE_PERIOD_DAYS days" +%Y-%m-%d)
+          LATE_END_TIMESTAMP=$(date -d "$LATE_END_DATE" +%s)
+          
+          # Assignment is active from release date until end of late period
+          if [ $CURRENT_TIMESTAMP -ge $RELEASE_TIMESTAMP ] && [ $CURRENT_TIMESTAMP -le $LATE_END_TIMESTAMP ]; then
+            ACTIVE_ASSIGNMENTS+=($ASSIGNMENT_NUM)
+            
+            # Determine status
+            if [ $CURRENT_TIMESTAMP -lt $DUE_TIMESTAMP ]; then
+              STATUS="ACTIVE (before due date)"
+            elif [ $CURRENT_TIMESTAMP -eq $DUE_TIMESTAMP ]; then
+              STATUS="ACTIVE (due today)"
+            else
+              STATUS="ACTIVE (late period)"
+            fi
+            
+            echo "✅ Assignment $ASSIGNMENT_NUM ($ASSIGNMENT_NAME) is $STATUS"
+            echo "   Release: $RELEASE_DATE | Due: $DUE_DATE | Late until: $LATE_END_DATE"
+          else
+            if [ $CURRENT_TIMESTAMP -lt $RELEASE_TIMESTAMP ]; then
+              STATUS="not yet released"
+            else
+              STATUS="late period ended"
+            fi
+            echo "❌ Assignment $ASSIGNMENT_NUM ($ASSIGNMENT_NAME) is inactive ($STATUS)"
+            echo "   Release: $RELEASE_DATE | Due: $DUE_DATE | Late until: $LATE_END_DATE"
+          fi
+        done
+        
+        echo ""
+        
+        # Handle manual workflow dispatch
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ -n "${{ github.event.inputs.assignment_numbers }}" ]; then
+            # Parse comma-separated assignment numbers
+            IFS=',' read -ra MANUAL_ASSIGNMENTS <<< "${{ github.event.inputs.assignment_numbers }}"
+            ACTIVE_ASSIGNMENTS=()
+            for assignment in "${MANUAL_ASSIGNMENTS[@]}"; do
+              # Trim whitespace and validate
+              assignment=$(echo "$assignment" | tr -d ' ')
+              if [[ "$assignment" =~ ^[0-9]+$ ]]; then
+                ACTIVE_ASSIGNMENTS+=($assignment)
+              fi
+            done
+            echo "🔧 Manual override: processing assignments ${ACTIVE_ASSIGNMENTS[*]}"
+          fi
+        fi
+        
+        # Convert array to JSON format for matrix strategy
+        if [ ${#ACTIVE_ASSIGNMENTS[@]} -eq 0 ]; then
+          echo "ℹ️  No active assignments found"
+          echo "active_assignments=false" >> $GITHUB_OUTPUT
+          echo "assignment_list=[]" >> $GITHUB_OUTPUT
+        else
+          echo "🎯 Active assignments: ${ACTIVE_ASSIGNMENTS[*]}"
+          if [ ${#ACTIVE_ASSIGNMENTS[@]} -gt 1 ]; then
+            echo "⚠️  Multiple assignments active - will process each one"
+          fi
+          # Convert to JSON array
+          ASSIGNMENT_JSON="[$(IFS=','; echo "${ACTIVE_ASSIGNMENTS[*]}")]"
+          echo "active_assignments=true" >> $GITHUB_OUTPUT
+          echo "assignment_list=$ASSIGNMENT_JSON" >> $GITHUB_OUTPUT
+        fi
+
+  reinvite-students:
+    needs: load-configuration
+    if: needs.load-configuration.outputs.active_assignments == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        assignment: ${{ fromJson(needs.load-configuration.outputs.assignment_list) }}
+      fail-fast: false  # Continue with other assignments even if one fails
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      
+    - name: Install yq for YAML processing
+      run: |
+        sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+        sudo chmod +x /usr/local/bin/yq
+        
+    - name: Set up GitHub CLI and validate access
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        gh auth status
+        
+        ORG_NAME="${{ needs.load-configuration.outputs.organization }}"
+        
+        # Test organization access
+        if ! gh api "orgs/$ORG_NAME" --silent; then
+          echo "❌ Error: Cannot access $ORG_NAME organization"
+          echo "Make sure the REINVITE_TOKEN has organization permissions"
+          exit 1
+        fi
+        echo "✅ Organization access confirmed for: $ORG_NAME"
+        
+    - name: Execute reinvite script for assignment ${{ matrix.assignment }}
+      env:
+        GH_TOKEN: ${{ secrets.REINVITE_TOKEN }}
+      run: |
+        chmod +x scripts/reinvite.sh
+        
+        echo "📄 Processing Assignment ${{ matrix.assignment }}"
+        echo "Organization: ${{ needs.load-configuration.outputs.organization }}"
+        echo "Semester: ${{ needs.load-configuration.outputs.semester }}"
+        
+        # Build command
+        CONFIG_FILE="${{ github.event.inputs.config_file || 'course-config.yml' }}"
+        CMD="./scripts/reinvite.sh -a ${{ matrix.assignment }} --config $CONFIG_FILE"
+        
+        # Add dry-run flag if specified
+        if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          CMD="$CMD --dry-run"
+          echo "🧪 Running in DRY RUN mode"
+        fi
+        
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.student_username }}" ]; then
+          CMD="$CMD -s ${{ github.event.inputs.student_username }}"
+          echo "👤 Targeting specific student: ${{ github.event.inputs.student_username }}"
+        fi
+        
+        echo "Executing: $CMD"
+        echo ""
+        
+        # Run with error handling
+        if $CMD; then
+          echo ""
+          echo "✅ Successfully processed assignment ${{ matrix.assignment }}"
+        else
+          echo ""
+          echo "❌ Failed to process assignment ${{ matrix.assignment }}"
+          exit 1
+        fi
+        
+    - name: Create job summary
+      if: always()
+      run: |
+        echo "## Assignment ${{ matrix.assignment }} Reinvite Results" >> $GITHUB_STEP_SUMMARY
+        echo "- **Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+        echo "- **Organization**: ${{ needs.load-configuration.outputs.organization }}" >> $GITHUB_STEP_SUMMARY
+        echo "- **Semester**: ${{ needs.load-configuration.outputs.semester }}" >> $GITHUB_STEP_SUMMARY
+        echo "- **Trigger**: ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
+        echo "- **Dry Run**: ${{ github.event.inputs.dry_run || 'false' }}" >> $GITHUB_STEP_SUMMARY
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.student_username }}" ]; then
+          echo "- **Target Student**: ${{ github.event.inputs.student_username }}" >> $GITHUB_STEP_SUMMARY
+        fi
+        echo "- **Processed At**: $(date -u)" >> $GITHUB_STEP_SUMMARY
+
+  create-overall-summary:
+    needs: [load-configuration, reinvite-students]
+    if: always()
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Create overall summary
+      run: |
+        echo "# 📋 GitHub Classroom Reinvite Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Date**: $(date -u)" >> $GITHUB_STEP_SUMMARY
+        echo "**Trigger**: ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Organization**: ${{ needs.load-configuration.outputs.organization }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Semester**: ${{ needs.load-configuration.outputs.semester }}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        
+        if [ "${{ needs.load-configuration.outputs.active_assignments }}" = "true" ]; then
+          echo "**Active Assignments Processed**: ${{ needs.load-configuration.outputs.assignment_list }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Reinvite Jobs Status**: ${{ needs.reinvite-students.result }}" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "**Result**: No active assignments found for current date" >> $GITHUB_STEP_SUMMARY
+        fi
